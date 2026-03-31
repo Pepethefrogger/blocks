@@ -1,0 +1,703 @@
+use std::fmt::Debug;
+
+use ring::signature;
+use ring::signature::Ed25519KeyPair;
+use ring::signature::KeyPair;
+
+use ring::signature::UnparsedPublicKey;
+use sha3::{Digest, Sha3_512};
+
+use crate::book::UnspentOutputBook;
+
+type Hash = sha3::digest::Output<Sha3_512>;
+
+pub const MAX_TRANSACTION_INPUTS: usize = 10;
+pub const MAX_TRANSACTION_OUTPUTS: usize = 10;
+pub const MAX_BLOCK_TRANSACTION_SIZE: usize = 10;
+pub const COINBASE_AMOUNT: u64 = 100;
+
+pub const HASH_LENGTH_CHECK: usize = 1;
+
+#[derive(PartialOrd, Ord, PartialEq, Eq, Clone, Copy, Hash, Default)]
+pub struct TxHash(Hash);
+
+impl Debug for TxHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        hex(self.0.as_ref(), f)
+    }
+}
+#[derive(PartialOrd, Ord, PartialEq, Eq, Clone, Copy, Hash, Default)]
+pub struct BlockHash(Hash);
+
+impl Debug for BlockHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        hex(self.0.as_ref(), f)
+    }
+}
+
+pub struct Key(Ed25519KeyPair);
+
+impl Key {
+    pub fn seed(seed: &[u8]) -> Self {
+        let mut seed_whole = [0u8; 32];
+        let len = seed.len().min(32);
+        seed_whole[..len].copy_from_slice(seed);
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed_whole).unwrap();
+        Self(key)
+    }
+
+    pub fn address(&self) -> Address {
+        Address(*self.0.public_key())
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Signature {
+        self.0.sign(msg).into()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Address(<Ed25519KeyPair as KeyPair>::PublicKey);
+
+impl PartialEq for Address {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl Debug for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        hex(self.0.as_ref(), f)
+    }
+}
+
+impl Address {
+    fn verify(&self, message: &[u8], signature: &Signature) -> bool {
+        UnparsedPublicKey::new(&signature::ED25519, &self.0)
+            .verify(message, signature.0.as_ref())
+            .is_ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Input {
+    pub transaction: TxHash,
+    pub output_idx: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Output {
+    pub recipient: Address,
+    pub amount: u64,
+}
+
+#[derive(Debug)]
+pub enum TransactionCheckFailure {
+    NoInputsDefined,
+    InputsDefineMultipleSenders,
+    BadSignature,
+    NonExistingUnspentOutput,
+    OutputsExceedInputs,
+    TooManyInputs,
+    TooManyOutputs,
+    ZeroOutput,
+}
+
+fn hex(slice: &[u8], f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    write!(f, "0x")?;
+    for b in slice {
+        write!(f, "{:x}", b)?
+    }
+    Ok(())
+}
+
+const SIGNATURE_LEN: usize = 64;
+pub struct Signature([u8; SIGNATURE_LEN]);
+
+impl Debug for Signature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        hex(&self.0, f)
+    }
+}
+
+impl Default for Signature {
+    fn default() -> Self {
+        Self([0; SIGNATURE_LEN])
+    }
+}
+
+impl From<signature::Signature> for Signature {
+    fn from(value: signature::Signature) -> Self {
+        Self(
+            value
+                .as_ref()
+                .try_into()
+                .expect("signature should have valid length"),
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Transaction {
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<Output>,
+    pub signature: Signature,
+    pub hash: TxHash,
+}
+
+impl Transaction {
+    fn hash<'a>(
+        inputs: impl IntoIterator<Item = &'a Input>,
+        outputs: impl IntoIterator<Item = &'a Output>,
+    ) -> TxHash {
+        let mut hasher = Sha3_512::new();
+        for i in inputs {
+            hasher.update(i.transaction.0);
+            hasher.update(i.output_idx.to_le_bytes());
+        }
+
+        for o in outputs {
+            hasher.update(o.recipient.0);
+            hasher.update(o.amount.to_le_bytes());
+        }
+
+        TxHash(hasher.finalize())
+    }
+
+    pub fn verify(
+        inputs: Vec<Input>,
+        outputs: Vec<Output>,
+        signature: Signature,
+        book: &UnspentOutputBook,
+    ) -> Result<Self, TransactionCheckFailure> {
+        let hash = Self::hash(&inputs, &outputs);
+        let tx = Self {
+            inputs,
+            outputs,
+            signature,
+            hash,
+        };
+
+        tx.check(book)?;
+
+        Ok(tx)
+    }
+
+    pub fn signed(inputs: Vec<Input>, outputs: Vec<Output>, key: &Key) -> Self {
+        assert!(inputs.len() <= MAX_TRANSACTION_INPUTS);
+        assert!(outputs.len() <= MAX_TRANSACTION_OUTPUTS);
+        assert!(outputs.len() > 0);
+        let hash = Self::hash(&inputs, &outputs);
+        let signature = key.sign(&hash.0).into();
+        Self {
+            inputs,
+            outputs,
+            signature,
+            hash,
+        }
+    }
+
+    pub fn verify_coinbase(
+        outputs: Vec<Output>,
+        excedent: u64,
+    ) -> Result<Self, TransactionCheckFailure> {
+        let empty = Vec::<Input>::new();
+        let hash = Self::hash(&empty, &outputs);
+        let tx = Self {
+            inputs: empty,
+            outputs,
+            signature: Default::default(),
+            hash,
+        };
+
+        tx.check_coinbase(excedent)?;
+
+        Ok(tx)
+    }
+
+    pub fn coinbase(outputs: Vec<Output>) -> Self {
+        assert!(outputs.len() <= MAX_TRANSACTION_OUTPUTS);
+        assert!(outputs.len() > 0);
+        let empty = Vec::<Input>::new();
+        let hash = Self::hash(&empty, &outputs);
+        Self {
+            inputs: empty,
+            outputs,
+            signature: Default::default(),
+            hash,
+        }
+    }
+
+    fn get_input(
+        &self,
+        book: &UnspentOutputBook,
+    ) -> Result<(u64, Address), TransactionCheckFailure> {
+        if self.inputs.len() == 0 {
+            return Err(TransactionCheckFailure::NoInputsDefined);
+        }
+
+        let mut address: Option<Address> = None;
+        let mut input: u64 = 0;
+        for i in &self.inputs {
+            let output = book
+                .get(&(i.transaction, i.output_idx))
+                .ok_or_else(|| TransactionCheckFailure::NonExistingUnspentOutput)?;
+            if address.as_ref().is_some_and(|a| a != &output.recipient) {
+                return Err(TransactionCheckFailure::InputsDefineMultipleSenders);
+            } else {
+                address.get_or_insert(output.recipient);
+            }
+            input += output.amount;
+        }
+
+        Ok((input, address.unwrap()))
+    }
+
+    fn get_output(&self) -> Result<u64, TransactionCheckFailure> {
+        let mut acc: u64 = 0;
+        for o in &self.outputs {
+            if o.amount == 0 {
+                return Err(TransactionCheckFailure::ZeroOutput);
+            }
+            acc += o.amount;
+        }
+
+        Ok(acc)
+    }
+
+    fn check_signature(&self, address: Address) -> bool {
+        let hash = self.hash;
+        address.verify(&hash.0, &self.signature)
+    }
+
+    pub fn check(&self, book: &UnspentOutputBook) -> Result<(), TransactionCheckFailure> {
+        if self.inputs.len() > MAX_TRANSACTION_INPUTS {
+            return Err(TransactionCheckFailure::TooManyInputs);
+        }
+
+        if self.outputs.len() > MAX_TRANSACTION_OUTPUTS {
+            return Err(TransactionCheckFailure::TooManyOutputs);
+        }
+
+        let (input, address) = self.get_input(book)?;
+        let output = self.get_output()?;
+
+        if output > input {
+            return Err(TransactionCheckFailure::OutputsExceedInputs);
+        }
+
+        if !self.check_signature(address) {
+            return Err(TransactionCheckFailure::BadSignature);
+        }
+
+        Ok(())
+    }
+
+    pub fn check_coinbase(&self, excedent: u64) -> Result<(), TransactionCheckFailure> {
+        assert!(self.inputs.len() == 0);
+        if self.outputs.len() > MAX_TRANSACTION_OUTPUTS {
+            return Err(TransactionCheckFailure::TooManyOutputs);
+        }
+
+        let output = self.get_output()?;
+        if output > excedent + COINBASE_AMOUNT {
+            return Err(TransactionCheckFailure::OutputsExceedInputs);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub enum BlockCheckFailure {
+    TransactionCheckFailure(TransactionCheckFailure),
+    InvalidNonce,
+    TooManyTransactions,
+    NoTransactions,
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub transactions: Vec<Transaction>,
+    pub previous_block: Option<BlockHash>,
+    pub nonce: u64,
+    pub hash: BlockHash,
+}
+
+impl Block {
+    pub fn hash<'a>(
+        transactions: impl IntoIterator<Item = &'a Transaction>,
+        previous_block: &Option<BlockHash>,
+        nonce: u64,
+    ) -> BlockHash {
+        let mut hasher = Sha3_512::new();
+        for t in transactions {
+            hasher.update(t.hash.0);
+        }
+        previous_block.map(|p| hasher.update(p.0));
+        hasher.update(nonce.to_le_bytes());
+
+        BlockHash(hasher.finalize())
+    }
+    fn verify_hash(hash: BlockHash) -> bool {
+        let first: [u8; HASH_LENGTH_CHECK] = hash.0[0..HASH_LENGTH_CHECK].try_into().unwrap();
+        first == [0; HASH_LENGTH_CHECK]
+    }
+
+    pub fn verify(
+        transactions: Vec<Transaction>,
+        previous_block: Option<BlockHash>,
+        nonce: u64,
+        excedent: u64,
+    ) -> Result<Self, BlockCheckFailure> {
+        if transactions.len() == 0 {
+            return Err(BlockCheckFailure::NoTransactions);
+        }
+        if transactions.len() > MAX_BLOCK_TRANSACTION_SIZE {
+            return Err(BlockCheckFailure::TooManyTransactions);
+        }
+
+        let coinbase = &transactions[0];
+        if coinbase.inputs.len() == 0 {
+            let output = coinbase
+                .get_output()
+                .map_err(|e| BlockCheckFailure::TransactionCheckFailure(e))?;
+            if output > excedent + COINBASE_AMOUNT {
+                return Err(BlockCheckFailure::TransactionCheckFailure(
+                    TransactionCheckFailure::OutputsExceedInputs,
+                ));
+            }
+        }
+
+        let hash = Self::hash(&transactions, &previous_block, nonce);
+        if !Self::verify_hash(hash) {
+            return Err(BlockCheckFailure::InvalidNonce);
+        }
+        Ok(Self {
+            transactions,
+            previous_block,
+            nonce,
+            hash,
+        })
+    }
+
+    pub fn mine(
+        mut transactions: Vec<Transaction>,
+        previous_block: Option<BlockHash>,
+        miner_address: Address,
+        excedent: u64,
+    ) -> Self {
+        assert!(transactions.len() <= MAX_BLOCK_TRANSACTION_SIZE - 1);
+        let coinbase = Transaction::coinbase(vec![Output {
+            recipient: miner_address,
+            amount: COINBASE_AMOUNT + excedent,
+        }]);
+        transactions.insert(0, coinbase);
+
+        Self::mine_raw(transactions, previous_block)
+    }
+
+    pub fn mine_raw(transactions: Vec<Transaction>, previous_block: Option<BlockHash>) -> Self {
+        assert!(transactions.len() <= MAX_BLOCK_TRANSACTION_SIZE);
+        let mut nonce = 0;
+        let mut hash = Self::hash(&transactions, &previous_block, nonce);
+        while !Self::verify_hash(hash) {
+            nonce += 1;
+            hash = Self::hash(&transactions, &previous_block, nonce);
+        }
+
+        Self {
+            transactions,
+            previous_block,
+            nonce,
+            hash,
+        }
+    }
+
+    pub fn get_hash(&self) -> BlockHash {
+        Self::hash(&self.transactions, &self.previous_block, self.nonce)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn transaction_verify() {
+        let key = Key::seed(&[5, 10, 25]);
+        let address = key.address();
+
+        let hash: TxHash = Default::default();
+        let mut book: UnspentOutputBook = HashMap::new();
+        book.insert(
+            (hash, 0),
+            Output {
+                recipient: address,
+                amount: 200,
+            },
+        );
+
+        let inputs = vec![Input {
+            transaction: hash,
+            output_idx: 0,
+        }];
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 30,
+        }];
+        let transaction = Transaction::signed(inputs, outputs, &key);
+
+        Transaction::verify(
+            transaction.inputs,
+            transaction.outputs,
+            transaction.signature,
+            &book,
+        )
+        .expect("should be a valid transaction");
+    }
+
+    #[test]
+    fn transaction_fails_with_invalid_amount() {
+        let key = Key::seed(&[5, 10, 25]);
+        let address = key.address();
+
+        let hash: TxHash = Default::default();
+        let mut book: UnspentOutputBook = HashMap::new();
+        book.insert(
+            (hash, 0),
+            Output {
+                recipient: address,
+                amount: 200,
+            },
+        );
+
+        let inputs = vec![Input {
+            transaction: hash,
+            output_idx: 0,
+        }];
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 400,
+        }];
+        let transaction = Transaction::signed(inputs, outputs, &key);
+
+        let err = Transaction::verify(
+            transaction.inputs,
+            transaction.outputs,
+            transaction.signature,
+            &book,
+        )
+        .expect_err("invalid amount should fail");
+
+        match err {
+            TransactionCheckFailure::OutputsExceedInputs => {}
+            err => panic!("{:?} not expected", err),
+        }
+    }
+
+    #[test]
+    fn transaction_fails_with_invalid_inputs() {
+        let key = Key::seed(&[5, 10, 25]);
+        let address = key.address();
+
+        let hash: TxHash = Default::default();
+        let mut book: UnspentOutputBook = HashMap::new();
+        book.insert(
+            (hash, 0),
+            Output {
+                recipient: address,
+                amount: 200,
+            },
+        );
+        book.insert(
+            (hash, 1),
+            Output {
+                recipient: Key::seed(&[1, 4, 29]).address(),
+                amount: 300,
+            },
+        );
+
+        let inputs = vec![
+            Input {
+                transaction: hash,
+                output_idx: 0,
+            },
+            Input {
+                transaction: hash,
+                output_idx: 1,
+            },
+        ];
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 400,
+        }];
+        let transaction = Transaction::signed(inputs, outputs, &key);
+
+        let err = Transaction::verify(
+            transaction.inputs,
+            transaction.outputs,
+            transaction.signature,
+            &book,
+        )
+        .expect_err("invalid inputs should fail");
+
+        match err {
+            TransactionCheckFailure::InputsDefineMultipleSenders => {}
+            err => panic!("{:?} not expected", err),
+        }
+    }
+
+    #[test]
+    fn transaction_fails_with_invalid_signature() {
+        let key = Key::seed(&[5, 10, 25]);
+        let address = key.address();
+
+        let hash: TxHash = Default::default();
+        let mut book: UnspentOutputBook = HashMap::new();
+        book.insert(
+            (hash, 0),
+            Output {
+                recipient: address,
+                amount: 200,
+            },
+        );
+
+        let inputs = vec![Input {
+            transaction: hash,
+            output_idx: 0,
+        }];
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 30,
+        }];
+
+        let fake_signature = key.sign(&[1, 14, 24]).into();
+        let mut transaction = Transaction::signed(inputs, outputs, &key);
+        transaction.signature = fake_signature;
+
+        let err = Transaction::verify(
+            transaction.inputs,
+            transaction.outputs,
+            transaction.signature,
+            &book,
+        )
+        .expect_err("invalid signature should fail");
+
+        match err {
+            TransactionCheckFailure::BadSignature => {}
+            err => panic!("{:?} not expected", err),
+        }
+    }
+
+    #[test]
+    fn block_verify() {
+        let key = Key::seed(&[5, 10, 25]);
+        let address = key.address();
+
+        let tx_hash: TxHash = Default::default();
+        let mut book: UnspentOutputBook = HashMap::new();
+        book.insert(
+            (tx_hash, 0),
+            Output {
+                recipient: address,
+                amount: 200,
+            },
+        );
+
+        let inputs = vec![Input {
+            transaction: tx_hash,
+            output_idx: 0,
+        }];
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 30,
+        }];
+        let transaction = Transaction::signed(inputs, outputs, &key);
+
+        let transactions = vec![transaction];
+
+        let block = Block::mine_raw(transactions, None);
+
+        let excedent = 170;
+
+        Block::verify(
+            block.transactions,
+            block.previous_block,
+            block.nonce,
+            excedent,
+        )
+        .expect("should be valid block");
+    }
+
+    #[test]
+    fn block_verify_with_coinbase() {
+        let key = Key::seed(&[5, 10, 25]);
+        let address = key.address();
+
+        let tx_hash: TxHash = Default::default();
+        let mut book: UnspentOutputBook = HashMap::new();
+        book.insert(
+            (tx_hash, 0),
+            Output {
+                recipient: address,
+                amount: 200,
+            },
+        );
+
+        let inputs = vec![Input {
+            transaction: tx_hash,
+            output_idx: 0,
+        }];
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 30,
+        }];
+        let transaction = Transaction::signed(inputs, outputs, &key);
+
+        let miner_address = Key::seed(&[4, 50, 12]).address();
+        let block = Block::mine(vec![transaction], None, miner_address, 30);
+
+        let excedent = 170;
+
+        Block::verify(
+            block.transactions,
+            block.previous_block,
+            block.nonce,
+            excedent,
+        )
+        .expect("should be valid block");
+    }
+
+    #[test]
+    fn transaction_coinbase_verify() {
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 30,
+        }];
+
+        let transaction = Transaction::coinbase(outputs);
+
+        Transaction::verify_coinbase(transaction.outputs, 300)
+            .expect("should be a valid transaction");
+    }
+
+    #[test]
+    fn transaction_coinbase_fails_with_invalid_amount() {
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 301 + COINBASE_AMOUNT,
+        }];
+
+        let transaction = Transaction::coinbase(outputs);
+
+        let err = Transaction::verify_coinbase(transaction.outputs, 300)
+            .expect_err("invalid amount should fail");
+
+        match err {
+            TransactionCheckFailure::OutputsExceedInputs => {}
+            err => panic!("{:?} not expected", err),
+        }
+    }
+}
