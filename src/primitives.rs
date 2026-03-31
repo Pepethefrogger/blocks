@@ -1,5 +1,7 @@
 use std::fmt::Debug;
 
+use crate::util::CancellationToken;
+
 use ring::signature;
 use ring::signature::Ed25519KeyPair;
 use ring::signature::KeyPair;
@@ -380,12 +382,13 @@ impl Block {
         })
     }
 
-    pub fn mine(
+    pub fn mine_async(
         mut transactions: Vec<Transaction>,
         previous_block: Option<BlockHash>,
         miner_address: Address,
         excedent: u64,
-    ) -> Self {
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
         assert!(transactions.len() <= MAX_BLOCK_TRANSACTION_SIZE - 1);
         let coinbase = Transaction::coinbase(vec![Output {
             recipient: miner_address,
@@ -393,24 +396,54 @@ impl Block {
         }]);
         transactions.insert(0, coinbase);
 
-        Self::mine_raw(transactions, previous_block)
+        Self::mine_raw_async(transactions, previous_block, cancellation)
     }
 
-    pub fn mine_raw(transactions: Vec<Transaction>, previous_block: Option<BlockHash>) -> Self {
+    pub fn mine(
+        transactions: Vec<Transaction>,
+        previous_block: Option<BlockHash>,
+        miner_address: Address,
+        excedent: u64,
+    ) -> Self {
+        let cancellation = CancellationToken::new();
+        Self::mine_async(
+            transactions,
+            previous_block,
+            miner_address,
+            excedent,
+            &cancellation,
+        )
+        .expect("token never should have been cancelled")
+    }
+
+    pub fn mine_raw_async(
+        transactions: Vec<Transaction>,
+        previous_block: Option<BlockHash>,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
         assert!(transactions.len() <= MAX_BLOCK_TRANSACTION_SIZE);
         let mut nonce = 0;
         let mut hash = Self::hash(&transactions, &previous_block, nonce);
         while !Self::verify_hash(hash) {
+            if cancellation.cancelled() {
+                return None;
+            }
             nonce += 1;
             hash = Self::hash(&transactions, &previous_block, nonce);
         }
 
-        Self {
+        Some(Self {
             transactions,
             previous_block,
             nonce,
             hash,
-        }
+        })
+    }
+
+    pub fn mine_raw(transactions: Vec<Transaction>, previous_block: Option<BlockHash>) -> Self {
+        let cancellation = CancellationToken::new();
+        Self::mine_raw_async(transactions, previous_block, &cancellation)
+            .expect("token never should have been cancelled")
     }
 
     pub fn get_hash(&self) -> BlockHash {
@@ -420,7 +453,7 @@ impl Block {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, thread};
 
     use super::*;
 
@@ -586,6 +619,36 @@ mod tests {
     }
 
     #[test]
+    fn transaction_coinbase_verify() {
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 30,
+        }];
+
+        let transaction = Transaction::coinbase(outputs);
+
+        Transaction::verify_coinbase(transaction.outputs, 300)
+            .expect("should be a valid transaction");
+    }
+
+    #[test]
+    fn transaction_coinbase_fails_with_invalid_amount() {
+        let outputs = vec![Output {
+            recipient: Key::seed(&[1, 50, 12]).address(),
+            amount: 301 + COINBASE_AMOUNT,
+        }];
+
+        let transaction = Transaction::coinbase(outputs);
+
+        let err = Transaction::verify_coinbase(transaction.outputs, 300);
+
+        assert!(matches!(
+            err,
+            Err(TransactionCheckFailure::OutputsExceedInputs)
+        ));
+    }
+
+    #[test]
     fn block_verify() {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
@@ -665,32 +728,16 @@ mod tests {
     }
 
     #[test]
-    fn transaction_coinbase_verify() {
-        let outputs = vec![Output {
-            recipient: Key::seed(&[1, 50, 12]).address(),
-            amount: 30,
-        }];
+    fn block_mine_async() {
+        let key = Key::seed(&[1, 4, 10]);
+        let addr = key.address();
 
-        let transaction = Transaction::coinbase(outputs);
+        let cancel = CancellationToken::new();
 
-        Transaction::verify_coinbase(transaction.outputs, 300)
-            .expect("should be a valid transaction");
-    }
-
-    #[test]
-    fn transaction_coinbase_fails_with_invalid_amount() {
-        let outputs = vec![Output {
-            recipient: Key::seed(&[1, 50, 12]).address(),
-            amount: 301 + COINBASE_AMOUNT,
-        }];
-
-        let transaction = Transaction::coinbase(outputs);
-
-        let err = Transaction::verify_coinbase(transaction.outputs, 300);
-
-        assert!(matches!(
-            err,
-            Err(TransactionCheckFailure::OutputsExceedInputs)
-        ));
+        thread::scope(|s| {
+            let h = s.spawn(|| Block::mine_async(vec![], None, addr, 0, &cancel));
+            cancel.cancel();
+            assert!(h.join().unwrap().is_none())
+        });
     }
 }
