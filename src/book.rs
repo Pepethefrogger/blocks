@@ -63,6 +63,7 @@ pub struct Tip {
 pub type TransactionBook = HashMap<TxHash, TxIndex>;
 pub type BlockBook = HashMap<BlockHash, Rc<BlockIndex>>;
 
+#[derive(Debug)]
 pub struct Tips(HashMap<BlockHash, Tip>);
 
 impl Tips {
@@ -256,6 +257,140 @@ mod tests {
     use crate::primitives::{COINBASE_AMOUNT, Input, Key};
 
     use super::*;
+
+    #[test]
+    fn node_rejects_block_with_missing_parent() {
+        let mut node = Node::new();
+        let fake_parent = BlockHash::default();
+        let block = Block::mine(vec![], Some(fake_parent), Key::seed(&[1]).address(), 0);
+        let result = node.add_block(block);
+
+        assert!(matches!(
+            result,
+            Err(AddBlockFailure::PreviousBlockNotFound)
+        ));
+    }
+
+    #[test]
+    fn node_handles_fork_creates_two_tips() {
+        let mut node = Node::new();
+        let addr = Key::seed(&[1, 2, 3]).address();
+        let addr2 = Key::seed(&[3, 5, 10]).address();
+
+        let genesis = Block::mine(vec![], None, addr, 0);
+        let ghash = genesis.hash;
+        node.add_block(genesis).unwrap();
+
+        let b1 = Block::mine(vec![], Some(ghash), addr, 0);
+        let b2 = Block::mine(vec![], Some(ghash), addr2, 0);
+
+        let h1 = b1.hash;
+        let h2 = b2.hash;
+
+        node.add_block(b1).unwrap();
+        node.add_block(b2).unwrap();
+
+        assert!(node.blocks.contains_key(&h1));
+        assert!(node.blocks.contains_key(&h2));
+
+        println!("{:#?}", node.tips);
+
+        let tips = node.tips.0.len();
+        assert_eq!(tips, 3)
+    }
+
+    #[test]
+    fn node_selects_longest_chain_as_tip() {
+        let mut node = Node::new();
+        let key = Key::seed(&[9, 9, 9]);
+        let addr = key.address();
+
+        let genesis = Block::mine(vec![], None, addr, 0);
+        let ghash = genesis.hash;
+        node.add_block(genesis).unwrap();
+
+        let mut parent = ghash;
+        let mut last_hash = ghash;
+
+        for _ in 0..5 {
+            let block = Block::mine(vec![], Some(parent), addr, 0);
+            parent = block.hash;
+            last_hash = block.hash;
+            node.add_block(block).unwrap();
+        }
+
+        let tip = node.tips.longest_chain().unwrap();
+        let tip_hashes: Vec<_> = tip.index.iter().map(|b| b.block.hash).collect();
+
+        assert_eq!(tip_hashes[0], last_hash);
+    }
+
+    #[test]
+    fn node_filters_double_spend_in_mempool() {
+        let mut node = Node::new();
+        let key = Key::seed(&[7, 7, 7]);
+        let addr = key.address();
+
+        let block = Block::mine(vec![], None, addr, 0);
+        let tx_hash = block.transactions[0].hash;
+        node.add_block(block).unwrap();
+
+        let tx1 = Transaction::signed(
+            vec![Input {
+                transaction: tx_hash,
+                output_idx: 0,
+            }],
+            vec![Output {
+                recipient: addr,
+                amount: 1,
+            }],
+            &key,
+        );
+
+        let tx2 = Transaction::signed(
+            vec![Input {
+                transaction: tx_hash,
+                output_idx: 0,
+            }],
+            vec![Output {
+                recipient: addr,
+                amount: 4,
+            }],
+            &key,
+        );
+
+        node.register_tx(tx1);
+        node.register_tx(tx2);
+
+        let valid: Vec<_> = node.valid_transactions().unwrap().collect();
+
+        assert_eq!(valid.len(), 1);
+    }
+
+    #[test]
+    fn tips_get_filtered_by_chain_difference() {
+        let mut node = Node::new();
+        let key = Key::seed(&[8, 8, 8]);
+        let addr = key.address();
+
+        let genesis = Block::mine(vec![], None, addr, 0);
+        let ghash = genesis.hash;
+        node.add_block(genesis).unwrap();
+
+        let mut parent = ghash;
+
+        for _ in 0..10 {
+            let b = Block::mine(vec![], Some(parent), addr, 0);
+            parent = b.hash;
+            node.add_block(b).unwrap();
+        }
+
+        node.tips.filter_tips();
+
+        let tips = &node.tips.0;
+
+        assert!(tips.values().all(|t| t.index.chain_length >= 4));
+    }
 
     #[test]
     fn node_correct_balance() {

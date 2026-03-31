@@ -488,13 +488,12 @@ mod tests {
             transaction.outputs,
             transaction.signature,
             &book,
-        )
-        .expect_err("invalid amount should fail");
+        );
 
-        match err {
-            TransactionCheckFailure::OutputsExceedInputs => {}
-            err => panic!("{:?} not expected", err),
-        }
+        assert!(matches!(
+            err,
+            Err(TransactionCheckFailure::OutputsExceedInputs)
+        ))
     }
 
     #[test]
@@ -540,13 +539,12 @@ mod tests {
             transaction.outputs,
             transaction.signature,
             &book,
-        )
-        .expect_err("invalid inputs should fail");
+        );
 
-        match err {
-            TransactionCheckFailure::InputsDefineMultipleSenders => {}
-            err => panic!("{:?} not expected", err),
-        }
+        assert!(matches!(
+            err,
+            Err(TransactionCheckFailure::InputsDefineMultipleSenders)
+        ))
     }
 
     #[test]
@@ -582,13 +580,9 @@ mod tests {
             transaction.outputs,
             transaction.signature,
             &book,
-        )
-        .expect_err("invalid signature should fail");
+        );
 
-        match err {
-            TransactionCheckFailure::BadSignature => {}
-            err => panic!("{:?} not expected", err),
-        }
+        assert!(matches!(err, Err(TransactionCheckFailure::BadSignature)));
     }
 
     #[test]
@@ -692,12 +686,11 @@ mod tests {
 
         let transaction = Transaction::coinbase(outputs);
 
-        let err = Transaction::verify_coinbase(transaction.outputs, 300)
-            .expect_err("invalid amount should fail");
+        let err = Transaction::verify_coinbase(transaction.outputs, 300);
 
-        match err {
-            TransactionCheckFailure::OutputsExceedInputs => {}
-            err => panic!("{:?} not expected", err),
-        }
+        assert!(matches!(
+            err,
+            Err(TransactionCheckFailure::OutputsExceedInputs)
+        ));
     }
 }
