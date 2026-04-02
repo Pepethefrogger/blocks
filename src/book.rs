@@ -1,6 +1,11 @@
 use std::{collections::HashMap, rc::Rc};
 
-use crate::primitives::{Address, Block, BlockCheckFailure, BlockHash, Transaction, TxHash};
+use crate::{
+    node::{BlockHeader, TransactionHeader},
+    primitives::{
+        Address, Block, BlockCheckFailure, BlockHash, Transaction, TransactionCheckFailure, TxHash,
+    },
+};
 
 const INVALIDATE_TIP_DIFFERENCE: u64 = 6;
 
@@ -9,7 +14,14 @@ pub type UnspentOutputSet = HashMap<(TxHash, u64), Address>;
 #[derive(Debug)]
 pub enum AddBlockFailure {
     BlockCheckFailure(BlockCheckFailure),
+    MissingTransactions(Vec<TxHash>),
     PreviousBlockNotFound,
+}
+
+impl From<BlockCheckFailure> for AddBlockFailure {
+    fn from(value: BlockCheckFailure) -> Self {
+        Self::BlockCheckFailure(value)
+    }
 }
 
 impl<'a> Block {
@@ -101,8 +113,19 @@ impl Book {
     }
 
     pub fn register_tx(&mut self, tx: Transaction) {
+        let tx = Rc::new(tx);
         let hash = tx.hash;
-        self.mempool.entry(hash).or_insert(tx.into());
+        self.mempool.entry(hash).or_insert(tx.clone());
+        self.transaction_book.insert(hash, tx);
+    }
+
+    pub fn register_tx_header(
+        &mut self,
+        tx: TransactionHeader,
+    ) -> Result<(), TransactionCheckFailure> {
+        let tx = Transaction::verified(tx.inputs, tx.outputs, tx.signature)?;
+        self.register_tx(tx);
+        Ok(())
     }
 
     fn build_tip(block: Rc<Block>) -> Tip {
@@ -156,6 +179,33 @@ impl Book {
         );
         self.tips.insert(hash, new_tip);
         self.blocks.insert(hash, block);
+
+        Ok(())
+    }
+
+    pub fn add_block_header(&mut self, block: BlockHeader) -> Result<(), AddBlockFailure> {
+        let mut found_tx = Vec::new();
+        let mut missing_tx = Vec::new();
+
+        for tx in &block.transactions {
+            match self.transaction_book.get(tx) {
+                Some(tx) => found_tx.push(tx.clone()),
+                None => missing_tx.push(tx.clone()),
+            }
+        }
+
+        if !missing_tx.is_empty() {
+            return Err(AddBlockFailure::MissingTransactions(missing_tx));
+        }
+
+        let previous = match self.blocks.get(&block.previous_block) {
+            Some(b) => b,
+            None => return Err(AddBlockFailure::PreviousBlockNotFound),
+        };
+
+        let block = Block::verified(found_tx, Some(previous.clone()), block.nonce)?;
+
+        self.add_block(block.into())?;
 
         Ok(())
     }
@@ -218,11 +268,11 @@ mod tests {
         let addr = Key::seed(&[1, 2, 3]).address();
         let addr2 = Key::seed(&[3, 5, 10]).address();
 
-        let genesis = Rc::new(Block::mine(vec![], None, addr, 0));
+        let genesis = Rc::new(Block::mine(vec![], None, addr));
         node.add_block(genesis.clone()).unwrap();
 
-        let b1 = Rc::new(Block::mine(vec![], Some(genesis.clone()), addr, 0));
-        let b2 = Rc::new(Block::mine(vec![], Some(genesis), addr2, 0));
+        let b1 = Rc::new(Block::mine(vec![], Some(genesis.clone()), addr));
+        let b2 = Rc::new(Block::mine(vec![], Some(genesis), addr2));
 
         let h1 = b1.hash;
         let h2 = b2.hash;
@@ -245,7 +295,7 @@ mod tests {
         let key = Key::seed(&[9, 9, 9]);
         let addr = key.address();
 
-        let genesis = Rc::new(Block::mine(vec![], None, addr, 0));
+        let genesis = Rc::new(Block::mine(vec![], None, addr));
         let ghash = genesis.hash;
         node.add_block(genesis.clone()).unwrap();
 
@@ -253,7 +303,7 @@ mod tests {
         let mut last_hash = ghash;
 
         for _ in 0..5 {
-            let block = Rc::new(Block::mine(vec![], Some(parent), addr, 0));
+            let block = Rc::new(Block::mine(vec![], Some(parent), addr));
             parent = block.clone();
             last_hash = block.hash;
             node.add_block(block).unwrap();
@@ -271,7 +321,7 @@ mod tests {
         let key = Key::seed(&[7, 7, 7]);
         let addr = key.address();
 
-        let block = Rc::new(Block::mine(vec![], None, addr, 0));
+        let block = Rc::new(Block::mine(vec![], None, addr));
         let tx = block.transactions[0].clone();
         node.add_block(block).unwrap();
 
@@ -313,13 +363,13 @@ mod tests {
         let key = Key::seed(&[8, 8, 8]);
         let addr = key.address();
 
-        let genesis = Rc::new(Block::mine(vec![], None, addr, 0));
+        let genesis = Rc::new(Block::mine(vec![], None, addr));
         node.add_block(genesis.clone()).unwrap();
 
         let mut parent = genesis;
 
         for _ in 0..10 {
-            let b = Rc::new(Block::mine(vec![], Some(parent), addr, 0));
+            let b = Rc::new(Block::mine(vec![], Some(parent), addr));
             parent = b.clone();
             node.add_block(b).unwrap();
         }
@@ -343,7 +393,7 @@ mod tests {
 
         let other_address = Key::seed(&[1, 24, 25]).address();
 
-        let block = Rc::new(Block::mine(vec![], None, address, 0));
+        let block = Rc::new(Block::mine(vec![], None, address));
 
         let tx = block.transactions[0].clone();
 
@@ -385,13 +435,13 @@ mod tests {
         let key = Key::seed(&[1, 54, 12]);
         let address = key.address();
 
-        let block = Rc::new(Block::mine(vec![], None, address, 0));
+        let block = Rc::new(Block::mine(vec![], None, address));
         let first_hash = block.hash;
         let first_tx_hash = block.transactions[0].hash;
 
         node.add_block(block.clone()).unwrap();
 
-        let block = Rc::new(Block::mine(vec![], Some(block), address, 0));
+        let block = Rc::new(Block::mine(vec![], Some(block), address));
         let second_hash = block.hash;
         let second_tx_hash = block.transactions[0].hash;
 
@@ -413,7 +463,7 @@ mod tests {
         let key = Key::seed(&[1, 54, 12]);
         let address = key.address();
 
-        let block = Rc::new(Block::mine(vec![], None, address, 0));
+        let block = Rc::new(Block::mine(vec![], None, address));
         let mined_tx = block.transactions[0].clone();
 
         node.add_block(block.clone()).unwrap();
@@ -424,7 +474,7 @@ mod tests {
         let other_key = Key::seed(&[1, 5, 124]);
         let other_address = other_key.address();
 
-        let block = Rc::new(Block::mine(vec![], Some(block), other_address, 0));
+        let block = Rc::new(Block::mine(vec![], Some(block), other_address));
         let other_mined_tx = block.transactions[0].clone();
 
         node.add_block(block.clone()).unwrap();
