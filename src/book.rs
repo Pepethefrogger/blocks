@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Deref, rc::Rc};
+use std::{collections::HashMap, rc::Rc};
 
 use crate::primitives::{
     Address, Block, BlockCheckFailure, BlockHash, Output, Transaction, TxHash,
@@ -14,54 +14,34 @@ pub enum AddBlockFailure {
     PreviousBlockNotFound,
 }
 
-#[derive(Debug)]
-pub struct BlockIndex {
-    pub chain_length: u64,
-    pub block: Block,
-    pub parent: Option<Rc<BlockIndex>>,
-}
-
-impl<'a> BlockIndex {
+impl<'a> Block {
     pub fn iter(&'a self) -> BlockIterator<'a> {
         BlockIterator { block: Some(self) }
     }
 }
 
 pub struct BlockIterator<'a> {
-    block: Option<&'a BlockIndex>,
+    block: Option<&'a Block>,
 }
 
 impl<'a> Iterator for BlockIterator<'a> {
-    type Item = &'a BlockIndex;
+    type Item = &'a Block;
 
     fn next(&mut self) -> Option<Self::Item> {
         let prev = self.block?;
-        self.block = prev.parent.as_deref();
+        self.block = prev.previous_block.as_deref();
         Some(prev)
-    }
-}
-
-pub struct TxIndex {
-    index: Rc<BlockIndex>,
-    transaction_idx: usize,
-}
-
-impl Deref for TxIndex {
-    type Target = Transaction;
-
-    fn deref(&self) -> &Self::Target {
-        &self.index.block.transactions[self.transaction_idx]
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Tip {
     unspent_outputs: UnspentOutputBook,
-    index: Rc<BlockIndex>,
+    block: Rc<Block>,
 }
 
-pub type TransactionBook = HashMap<TxHash, TxIndex>;
-pub type BlockBook = HashMap<BlockHash, Rc<BlockIndex>>;
+pub type TransactionBook = HashMap<TxHash, Rc<Transaction>>;
+pub type BlockBook = HashMap<BlockHash, Rc<Block>>;
 
 #[derive(Debug)]
 pub struct Tips(HashMap<BlockHash, Tip>);
@@ -75,16 +55,16 @@ impl Tips {
         self.0
             .iter()
             .map(|(_, t)| t)
-            .max_by(|a, b| a.index.chain_length.cmp(&b.index.chain_length))
+            .max_by(|a, b| a.block.height.cmp(&b.block.height))
     }
 
-    fn find_same_chain(block: &BlockIndex, hash: &BlockHash) -> bool {
-        block.iter().find(|b| &b.block.hash == hash).is_some()
+    fn find_same_chain(block: &Block, hash: &BlockHash) -> bool {
+        block.iter().find(|b| &b.hash == hash).is_some()
     }
 
     fn find_parent_tip(&self, hash: &BlockHash) -> Option<&Tip> {
         for (_, t) in &self.0 {
-            if Self::find_same_chain(&t.index, hash) {
+            if Self::find_same_chain(&t.block, hash) {
                 return Some(t);
             }
         }
@@ -97,9 +77,9 @@ impl Tips {
     }
 
     pub fn filter_tips(&mut self) -> Option<()> {
-        let max_chain_length = self.longest_chain()?.index.chain_length;
+        let max_chain_length = self.longest_chain()?.block.height;
         self.0
-            .extract_if(|_, t| max_chain_length - t.index.chain_length >= INVALIDATE_TIP_DIFFERENCE)
+            .extract_if(|_, t| max_chain_length - t.block.height >= INVALIDATE_TIP_DIFFERENCE)
             .for_each(drop);
         Some(())
     }
@@ -127,19 +107,15 @@ impl Node {
         self.mempool.entry(hash).or_insert(tx.into());
     }
 
-    pub fn next_block(&self, block: &Block) -> Option<&Block> {
-        self.blocks.get(&block.previous_block?).map(|b| &b.block)
-    }
-
-    fn build_tip(index: Rc<BlockIndex>) -> Tip {
+    fn build_tip(block: Rc<Block>) -> Tip {
         let mut unspent_outputs: UnspentOutputBook = HashMap::new();
-        for i in index.iter() {
-            Self::update_unspent_transactions(&mut unspent_outputs, &i.block);
+        for b in block.iter() {
+            Self::update_unspent_transactions(&mut unspent_outputs, b);
         }
 
         Tip {
             unspent_outputs,
-            index: index.clone(),
+            block: block.clone(),
         }
     }
 
@@ -158,58 +134,28 @@ impl Node {
         });
     }
 
-    pub fn add_block(&mut self, block: Block) -> Result<(), AddBlockFailure> {
+    pub fn add_block(&mut self, block: Rc<Block>) -> Result<(), AddBlockFailure> {
         let hash = block.hash;
         let previous = block.previous_block.clone();
 
-        let new_index = match previous {
-            Some(p) => {
-                let parent_index = match self.blocks.get(&p) {
-                    Some(b) => b.clone(),
-                    None => return Err(AddBlockFailure::PreviousBlockNotFound),
-                };
-                Rc::new(BlockIndex {
-                    chain_length: parent_index.chain_length + 1,
-                    parent: Some(parent_index),
-                    block,
-                })
-            }
-            None => Rc::new(BlockIndex {
-                chain_length: 1,
-                parent: None,
-                block,
-            }),
-        };
-
-        let new_tip = match previous.and_then(|p| self.tips.find_parent_tip(&p)) {
+        let new_tip = match previous.and_then(|p| self.tips.find_parent_tip(&p.hash)) {
             Some(t) => {
                 let mut t = t.clone();
-                Self::update_unspent_transactions(&mut t.unspent_outputs, &new_index.block);
-                t.index = new_index.clone();
+                Self::update_unspent_transactions(&mut t.unspent_outputs, &block);
+                t.block = block.clone();
                 t
             }
-            None => Self::build_tip(new_index.clone()),
+            None => Self::build_tip(block.clone()),
         };
 
-        self.transaction_book
-            .extend(
-                new_index
-                    .block
-                    .transactions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        (
-                            t.hash.clone(),
-                            TxIndex {
-                                index: new_index.clone(),
-                                transaction_idx: i,
-                            },
-                        )
-                    }),
-            );
+        self.transaction_book.extend(
+            block
+                .transactions
+                .iter()
+                .map(|t| (t.hash.clone(), t.clone())),
+        );
         self.tips.insert(hash, new_tip);
-        self.blocks.insert(hash, new_index);
+        self.blocks.insert(hash, block);
 
         Ok(())
     }
@@ -254,22 +200,11 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use crate::primitives::{COINBASE_AMOUNT, Input, Key};
 
     use super::*;
-
-    #[test]
-    fn node_rejects_block_with_missing_parent() {
-        let mut node = Node::new();
-        let fake_parent = BlockHash::default();
-        let block = Block::mine(vec![], Some(fake_parent), Key::seed(&[1]).address(), 0);
-        let result = node.add_block(block);
-
-        assert!(matches!(
-            result,
-            Err(AddBlockFailure::PreviousBlockNotFound)
-        ));
-    }
 
     #[test]
     fn node_handles_fork_creates_two_tips() {
@@ -277,12 +212,11 @@ mod tests {
         let addr = Key::seed(&[1, 2, 3]).address();
         let addr2 = Key::seed(&[3, 5, 10]).address();
 
-        let genesis = Block::mine(vec![], None, addr, 0);
-        let ghash = genesis.hash;
-        node.add_block(genesis).unwrap();
+        let genesis = Rc::new(Block::mine(vec![], None, addr, 0));
+        node.add_block(genesis.clone()).unwrap();
 
-        let b1 = Block::mine(vec![], Some(ghash), addr, 0);
-        let b2 = Block::mine(vec![], Some(ghash), addr2, 0);
+        let b1 = Rc::new(Block::mine(vec![], Some(genesis.clone()), addr, 0));
+        let b2 = Rc::new(Block::mine(vec![], Some(genesis), addr2, 0));
 
         let h1 = b1.hash;
         let h2 = b2.hash;
@@ -305,22 +239,22 @@ mod tests {
         let key = Key::seed(&[9, 9, 9]);
         let addr = key.address();
 
-        let genesis = Block::mine(vec![], None, addr, 0);
+        let genesis = Rc::new(Block::mine(vec![], None, addr, 0));
         let ghash = genesis.hash;
-        node.add_block(genesis).unwrap();
+        node.add_block(genesis.clone()).unwrap();
 
-        let mut parent = ghash;
+        let mut parent = genesis;
         let mut last_hash = ghash;
 
         for _ in 0..5 {
-            let block = Block::mine(vec![], Some(parent), addr, 0);
-            parent = block.hash;
+            let block = Rc::new(Block::mine(vec![], Some(parent), addr, 0));
+            parent = block.clone();
             last_hash = block.hash;
             node.add_block(block).unwrap();
         }
 
         let tip = node.tips.longest_chain().unwrap();
-        let tip_hashes: Vec<_> = tip.index.iter().map(|b| b.block.hash).collect();
+        let tip_hashes: Vec<_> = tip.block.iter().map(|b| b.hash).collect();
 
         assert_eq!(tip_hashes[0], last_hash);
     }
@@ -331,7 +265,7 @@ mod tests {
         let key = Key::seed(&[7, 7, 7]);
         let addr = key.address();
 
-        let block = Block::mine(vec![], None, addr, 0);
+        let block = Rc::new(Block::mine(vec![], None, addr, 0));
         let tx_hash = block.transactions[0].hash;
         node.add_block(block).unwrap();
 
@@ -373,15 +307,14 @@ mod tests {
         let key = Key::seed(&[8, 8, 8]);
         let addr = key.address();
 
-        let genesis = Block::mine(vec![], None, addr, 0);
-        let ghash = genesis.hash;
-        node.add_block(genesis).unwrap();
+        let genesis = Rc::new(Block::mine(vec![], None, addr, 0));
+        node.add_block(genesis.clone()).unwrap();
 
-        let mut parent = ghash;
+        let mut parent = genesis;
 
         for _ in 0..10 {
-            let b = Block::mine(vec![], Some(parent), addr, 0);
-            parent = b.hash;
+            let b = Rc::new(Block::mine(vec![], Some(parent), addr, 0));
+            parent = b.clone();
             node.add_block(b).unwrap();
         }
 
@@ -389,7 +322,10 @@ mod tests {
 
         let tips = &node.tips.0;
 
-        assert!(tips.values().all(|t| t.index.chain_length >= 4));
+        println!("Tips");
+        println!("{:#?}", tips);
+
+        assert!(tips.values().all(|t| t.block.height >= 4),);
     }
 
     #[test]
@@ -401,12 +337,11 @@ mod tests {
 
         let other_address = Key::seed(&[1, 24, 25]).address();
 
-        let block = Block::mine(vec![], None, address, 0);
-        let block_hash = block.hash;
+        let block = Rc::new(Block::mine(vec![], None, address, 0));
 
         let tx_hash = block.transactions[0].hash;
 
-        node.add_block(block).unwrap();
+        node.add_block(block.clone()).unwrap();
 
         let inputs = vec![Input {
             transaction: tx_hash,
@@ -426,15 +361,15 @@ mod tests {
 
         let tx = Transaction::signed(inputs, outputs, &key);
 
-        let block = Block::mine_raw(vec![tx], Some(block_hash));
+        let block = Rc::new(Block::mine_raw(vec![tx.into()], Some(block)));
 
         node.add_block(block).unwrap();
 
         let balance = node.balance(address).expect("should have balance");
-        assert!(balance == COINBASE_AMOUNT / 2);
+        assert_eq!(balance, COINBASE_AMOUNT / 2);
 
         let balance = node.balance(other_address).expect("should have balance");
-        assert!(balance == COINBASE_AMOUNT / 2);
+        assert_eq!(balance, COINBASE_AMOUNT / 2);
     }
 
     #[test]
@@ -444,20 +379,20 @@ mod tests {
         let key = Key::seed(&[1, 54, 12]);
         let address = key.address();
 
-        let block = Block::mine(vec![], None, address, 0);
+        let block = Rc::new(Block::mine(vec![], None, address, 0));
         let first_hash = block.hash;
         let first_tx_hash = block.transactions[0].hash;
 
-        node.add_block(block).unwrap();
+        node.add_block(block.clone()).unwrap();
 
-        let block = Block::mine(vec![], Some(first_hash), address, 0);
+        let block = Rc::new(Block::mine(vec![], Some(block), address, 0));
         let second_hash = block.hash;
         let second_tx_hash = block.transactions[0].hash;
 
-        node.add_block(block).unwrap();
+        node.add_block(block.clone()).unwrap();
 
         let best_tip = node.tips.longest_chain().unwrap();
-        let blocks: Vec<_> = best_tip.index.iter().map(|i| i.block.hash).collect();
+        let blocks: Vec<_> = best_tip.block.iter().map(|b| b.hash).collect();
 
         assert_eq!(blocks, vec![second_hash, first_hash]);
 
@@ -472,11 +407,10 @@ mod tests {
         let key = Key::seed(&[1, 54, 12]);
         let address = key.address();
 
-        let block = Block::mine(vec![], None, address, 0);
-        let block_hash = block.hash;
+        let block = Rc::new(Block::mine(vec![], None, address, 0));
         let mined_tx_hash = block.transactions[0].hash;
 
-        node.add_block(block).unwrap();
+        node.add_block(block.clone()).unwrap();
 
         println!("UNSPENT");
         println!("{:#?}", node.tips.longest_chain().unwrap().unspent_outputs);
@@ -484,10 +418,10 @@ mod tests {
         let other_key = Key::seed(&[1, 5, 124]);
         let other_address = other_key.address();
 
-        let block = Block::mine(vec![], Some(block_hash), other_address, 0);
+        let block = Rc::new(Block::mine(vec![], Some(block), other_address, 0));
         let other_mined_tx_hash = block.transactions[0].hash;
 
-        node.add_block(block).unwrap();
+        node.add_block(block.clone()).unwrap();
 
         println!("UNSPENT");
         println!("{:#?}", node.tips.longest_chain().unwrap().unspent_outputs);

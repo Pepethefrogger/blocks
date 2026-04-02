@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::rc::Rc;
 
 use crate::util::CancellationToken;
 
@@ -165,22 +166,25 @@ impl Transaction {
         TxHash(hasher.finalize())
     }
 
-    pub fn verify(
+    pub fn unchecked(inputs: Vec<Input>, outputs: Vec<Output>, signature: Signature) -> Self {
+        let hash = Self::hash(&inputs, &outputs);
+        Self {
+            inputs,
+            outputs,
+            signature,
+            hash,
+        }
+    }
+
+    pub fn verified(
         inputs: Vec<Input>,
         outputs: Vec<Output>,
         signature: Signature,
         book: &UnspentOutputBook,
     ) -> Result<Self, TransactionCheckFailure> {
-        let hash = Self::hash(&inputs, &outputs);
-        let tx = Self {
-            inputs,
-            outputs,
-            signature,
-            hash,
-        };
+        let tx = Self::unchecked(inputs, outputs, signature);
 
-        tx.check(book)?;
-
+        tx.verify(book)?;
         Ok(tx)
     }
 
@@ -271,7 +275,7 @@ impl Transaction {
         address.verify(&hash.0, &self.signature)
     }
 
-    pub fn check(&self, book: &UnspentOutputBook) -> Result<(), TransactionCheckFailure> {
+    pub fn verify(&self, book: &UnspentOutputBook) -> Result<(), TransactionCheckFailure> {
         if self.inputs.len() > MAX_TRANSACTION_INPUTS {
             return Err(TransactionCheckFailure::TooManyInputs);
         }
@@ -294,7 +298,7 @@ impl Transaction {
         Ok(())
     }
 
-    pub fn check_coinbase(&self, excedent: u64) -> Result<(), TransactionCheckFailure> {
+    fn check_coinbase(&self, excedent: u64) -> Result<(), TransactionCheckFailure> {
         assert!(self.inputs.len() == 0);
         if self.outputs.len() > MAX_TRANSACTION_OUTPUTS {
             return Err(TransactionCheckFailure::TooManyOutputs);
@@ -319,16 +323,17 @@ pub enum BlockCheckFailure {
 
 #[derive(Debug)]
 pub struct Block {
-    pub transactions: Vec<Transaction>,
-    pub previous_block: Option<BlockHash>,
+    pub transactions: Vec<Rc<Transaction>>,
+    pub previous_block: Option<Rc<Block>>,
     pub nonce: u64,
     pub hash: BlockHash,
+    pub height: u64,
 }
 
 impl Block {
     pub fn hash<'a>(
-        transactions: impl IntoIterator<Item = &'a Transaction>,
-        previous_block: &Option<BlockHash>,
+        transactions: &Vec<Rc<Transaction>>,
+        previous_block: Option<&BlockHash>,
         nonce: u64,
     ) -> BlockHash {
         let mut hasher = Sha3_512::new();
@@ -340,14 +345,31 @@ impl Block {
 
         BlockHash(hasher.finalize())
     }
+
     fn verify_hash(hash: BlockHash) -> bool {
         let first: [u8; HASH_LENGTH_CHECK] = hash.0[0..HASH_LENGTH_CHECK].try_into().unwrap();
         first == [0; HASH_LENGTH_CHECK]
     }
 
-    pub fn verify(
-        transactions: Vec<Transaction>,
-        previous_block: Option<BlockHash>,
+    fn new(
+        transactions: Vec<Rc<Transaction>>,
+        previous_block: Option<Rc<Block>>,
+        nonce: u64,
+        hash: BlockHash,
+    ) -> Self {
+        let height = previous_block.as_ref().map(|b| b.height + 1).unwrap_or(1);
+        Self {
+            transactions,
+            previous_block,
+            nonce,
+            hash,
+            height,
+        }
+    }
+
+    pub fn verified(
+        transactions: Vec<Rc<Transaction>>,
+        previous_block: Option<Rc<Block>>,
         nonce: u64,
         excedent: u64,
     ) -> Result<Self, BlockCheckFailure> {
@@ -370,21 +392,17 @@ impl Block {
             }
         }
 
-        let hash = Self::hash(&transactions, &previous_block, nonce);
+        let prev_hash = previous_block.as_ref().map(|b| &b.hash);
+        let hash = Self::hash(&transactions, prev_hash, nonce);
         if !Self::verify_hash(hash) {
             return Err(BlockCheckFailure::InvalidNonce);
         }
-        Ok(Self {
-            transactions,
-            previous_block,
-            nonce,
-            hash,
-        })
+        Ok(Self::new(transactions, previous_block, nonce, hash))
     }
 
     pub fn mine_async(
-        mut transactions: Vec<Transaction>,
-        previous_block: Option<BlockHash>,
+        mut transactions: Vec<Rc<Transaction>>,
+        previous_block: Option<Rc<Block>>,
         miner_address: Address,
         excedent: u64,
         cancellation: &CancellationToken,
@@ -393,15 +411,16 @@ impl Block {
         let coinbase = Transaction::coinbase(vec![Output {
             recipient: miner_address,
             amount: COINBASE_AMOUNT + excedent,
-        }]);
+        }])
+        .into();
         transactions.insert(0, coinbase);
 
         Self::mine_raw_async(transactions, previous_block, cancellation)
     }
 
     pub fn mine(
-        transactions: Vec<Transaction>,
-        previous_block: Option<BlockHash>,
+        transactions: Vec<Rc<Transaction>>,
+        previous_block: Option<Rc<Block>>,
         miner_address: Address,
         excedent: u64,
     ) -> Self {
@@ -417,37 +436,30 @@ impl Block {
     }
 
     pub fn mine_raw_async(
-        transactions: Vec<Transaction>,
-        previous_block: Option<BlockHash>,
+        transactions: Vec<Rc<Transaction>>,
+        previous_block: Option<Rc<Block>>,
         cancellation: &CancellationToken,
     ) -> Option<Self> {
         assert!(transactions.len() <= MAX_BLOCK_TRANSACTION_SIZE);
+        let prev_hash = previous_block.as_ref().map(|b| &b.hash);
+
         let mut nonce = 0;
-        let mut hash = Self::hash(&transactions, &previous_block, nonce);
+        let mut hash = Self::hash(&transactions, prev_hash, nonce);
         while !Self::verify_hash(hash) {
             if cancellation.cancelled() {
                 return None;
             }
             nonce += 1;
-            hash = Self::hash(&transactions, &previous_block, nonce);
+            hash = Self::hash(&transactions, prev_hash, nonce);
         }
 
-        Some(Self {
-            transactions,
-            previous_block,
-            nonce,
-            hash,
-        })
+        Some(Self::new(transactions, previous_block, nonce, hash))
     }
 
-    pub fn mine_raw(transactions: Vec<Transaction>, previous_block: Option<BlockHash>) -> Self {
+    pub fn mine_raw(transactions: Vec<Rc<Transaction>>, previous_block: Option<Rc<Block>>) -> Self {
         let cancellation = CancellationToken::new();
         Self::mine_raw_async(transactions, previous_block, &cancellation)
             .expect("token never should have been cancelled")
-    }
-
-    pub fn get_hash(&self) -> BlockHash {
-        Self::hash(&self.transactions, &self.previous_block, self.nonce)
     }
 }
 
@@ -482,7 +494,7 @@ mod tests {
         }];
         let transaction = Transaction::signed(inputs, outputs, &key);
 
-        Transaction::verify(
+        Transaction::verified(
             transaction.inputs,
             transaction.outputs,
             transaction.signature,
@@ -516,7 +528,7 @@ mod tests {
         }];
         let transaction = Transaction::signed(inputs, outputs, &key);
 
-        let err = Transaction::verify(
+        let err = Transaction::verified(
             transaction.inputs,
             transaction.outputs,
             transaction.signature,
@@ -567,7 +579,7 @@ mod tests {
         }];
         let transaction = Transaction::signed(inputs, outputs, &key);
 
-        let err = Transaction::verify(
+        let err = Transaction::verified(
             transaction.inputs,
             transaction.outputs,
             transaction.signature,
@@ -608,7 +620,7 @@ mod tests {
         let mut transaction = Transaction::signed(inputs, outputs, &key);
         transaction.signature = fake_signature;
 
-        let err = Transaction::verify(
+        let err = Transaction::verified(
             transaction.inputs,
             transaction.outputs,
             transaction.signature,
@@ -673,13 +685,13 @@ mod tests {
         }];
         let transaction = Transaction::signed(inputs, outputs, &key);
 
-        let transactions = vec![transaction];
+        let transactions = vec![transaction.into()];
 
         let block = Block::mine_raw(transactions, None);
 
         let excedent = 170;
 
-        Block::verify(
+        Block::verified(
             block.transactions,
             block.previous_block,
             block.nonce,
@@ -714,11 +726,11 @@ mod tests {
         let transaction = Transaction::signed(inputs, outputs, &key);
 
         let miner_address = Key::seed(&[4, 50, 12]).address();
-        let block = Block::mine(vec![transaction], None, miner_address, 30);
+        let block = Block::mine(vec![transaction.into()], None, miner_address, 30);
 
         let excedent = 170;
 
-        Block::verify(
+        Block::verified(
             block.transactions,
             block.previous_block,
             block.nonce,
@@ -735,9 +747,11 @@ mod tests {
         let cancel = CancellationToken::new();
 
         thread::scope(|s| {
-            let h = s.spawn(|| Block::mine_async(vec![], None, addr, 0, &cancel));
+            s.spawn(|| {
+                let block = Block::mine_async(vec![], None, addr, 0, &cancel);
+                assert!(block.is_none())
+            });
             cancel.cancel();
-            assert!(h.join().unwrap().is_none())
         });
     }
 }
