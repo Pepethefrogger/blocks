@@ -10,7 +10,7 @@ use ring::signature::KeyPair;
 use ring::signature::UnparsedPublicKey;
 use sha3::{Digest, Sha3_512};
 
-use crate::book::UnspentOutputBook;
+use crate::book::UnspentOutputSet;
 
 type Hash = sha3::digest::Output<Sha3_512>;
 
@@ -81,10 +81,19 @@ impl Address {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Input {
-    pub transaction: TxHash,
+    pub transaction: Rc<Transaction>,
     pub output_idx: u64,
+}
+
+impl Input {
+    fn output(&self) -> Result<&Output, TransactionCheckFailure> {
+        self.transaction
+            .outputs
+            .get(self.output_idx as usize)
+            .ok_or(TransactionCheckFailure::NonExistingOutput)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -103,6 +112,7 @@ pub enum TransactionCheckFailure {
     TooManyInputs,
     TooManyOutputs,
     ZeroOutput,
+    NonExistingOutput,
 }
 
 fn hex(slice: &[u8], f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -145,6 +155,10 @@ pub struct Transaction {
     pub outputs: Vec<Output>,
     pub signature: Signature,
     pub hash: TxHash,
+
+    // Cached fields
+    pub excedent: u64,
+    pub address: Option<Address>,
 }
 
 impl Transaction {
@@ -154,7 +168,7 @@ impl Transaction {
     ) -> TxHash {
         let mut hasher = Sha3_512::new();
         for i in inputs {
-            hasher.update(i.transaction.0);
+            hasher.update(i.transaction.hash.0);
             hasher.update(i.output_idx.to_le_bytes());
         }
 
@@ -166,25 +180,95 @@ impl Transaction {
         TxHash(hasher.finalize())
     }
 
-    pub fn unchecked(inputs: Vec<Input>, outputs: Vec<Output>, signature: Signature) -> Self {
+    fn spend_data(
+        inputs: &Vec<Input>,
+        outputs: &Vec<Output>,
+    ) -> Result<(u64, Option<Address>), TransactionCheckFailure> {
+        let mut input = 0;
+        let mut address = None;
+        for i in inputs {
+            let output = i.output()?;
+            if output.amount == 0 {
+                return Err(TransactionCheckFailure::ZeroOutput);
+            }
+            match address {
+                Some(address) => {
+                    if output.recipient != address {
+                        return Err(TransactionCheckFailure::InputsDefineMultipleSenders);
+                    }
+                }
+                None => {
+                    let _ = address.insert(output.recipient);
+                }
+            }
+
+            input += output.amount;
+        }
+
+        let output = outputs.iter().fold(0, |acc, o| acc + o.amount);
+
+        println!("Inputs: {}, Outputs: {}", input, output);
+        let excedent = match input.checked_sub(output) {
+            Some(diff) => diff,
+            None => return Err(TransactionCheckFailure::OutputsExceedInputs),
+        };
+
+        Ok((excedent, address))
+    }
+
+    pub fn unchecked(
+        inputs: Vec<Input>,
+        outputs: Vec<Output>,
+        signature: Signature,
+    ) -> Result<Self, TransactionCheckFailure> {
+        let (excedent, address) = Self::spend_data(&inputs, &outputs)?;
+
         let hash = Self::hash(&inputs, &outputs);
-        Self {
+        Ok(Self {
             inputs,
             outputs,
             signature,
             hash,
-        }
+            excedent,
+            address,
+        })
     }
 
     pub fn verified(
         inputs: Vec<Input>,
         outputs: Vec<Output>,
         signature: Signature,
-        book: &UnspentOutputBook,
     ) -> Result<Self, TransactionCheckFailure> {
-        let tx = Self::unchecked(inputs, outputs, signature);
+        if inputs.len() == 0 {
+            return Err(TransactionCheckFailure::NoInputsDefined);
+        }
+        if inputs.len() > MAX_TRANSACTION_INPUTS {
+            return Err(TransactionCheckFailure::TooManyInputs);
+        }
 
-        tx.verify(book)?;
+        if outputs.len() > MAX_TRANSACTION_OUTPUTS {
+            return Err(TransactionCheckFailure::TooManyOutputs);
+        }
+
+        let tx = Self::unchecked(inputs, outputs, signature)?;
+        tx.check_signature()?;
+
+        Ok(tx)
+    }
+
+    pub fn confirmed(
+        inputs: Vec<Input>,
+        outputs: Vec<Output>,
+        signature: Signature,
+        book: &UnspentOutputSet,
+    ) -> Result<Self, TransactionCheckFailure> {
+        let tx = Self::verified(inputs, outputs, signature)?;
+
+        for i in &tx.inputs {
+            if !book.contains_key(&(i.transaction.hash, i.output_idx)) {
+                return Err(TransactionCheckFailure::NonExistingUnspentOutput);
+            }
+        }
         Ok(tx)
     }
 
@@ -194,11 +278,15 @@ impl Transaction {
         assert!(outputs.len() > 0);
         let hash = Self::hash(&inputs, &outputs);
         let signature = key.sign(&hash.0).into();
+
+        let (excedent, address) = Self::spend_data(&inputs, &outputs).expect("this shouldn't fail");
         Self {
             inputs,
             outputs,
             signature,
             hash,
+            excedent,
+            address,
         }
     }
 
@@ -213,6 +301,8 @@ impl Transaction {
             outputs,
             signature: Default::default(),
             hash,
+            excedent,
+            address: None,
         };
 
         tx.check_coinbase(excedent)?;
@@ -230,72 +320,23 @@ impl Transaction {
             outputs,
             signature: Default::default(),
             hash,
+            address: None,
+            excedent: 0,
         }
     }
 
-    fn get_input(
-        &self,
-        book: &UnspentOutputBook,
-    ) -> Result<(u64, Address), TransactionCheckFailure> {
-        if self.inputs.len() == 0 {
-            return Err(TransactionCheckFailure::NoInputsDefined);
-        }
+    fn check_signature(&self) -> Result<(), TransactionCheckFailure> {
+        let address = match self.address {
+            Some(address) => address,
+            None => return Ok(()),
+        };
 
-        let mut address: Option<Address> = None;
-        let mut input: u64 = 0;
-        for i in &self.inputs {
-            let output = book
-                .get(&(i.transaction, i.output_idx))
-                .ok_or_else(|| TransactionCheckFailure::NonExistingUnspentOutput)?;
-            if address.as_ref().is_some_and(|a| a != &output.recipient) {
-                return Err(TransactionCheckFailure::InputsDefineMultipleSenders);
-            } else {
-                address.get_or_insert(output.recipient);
-            }
-            input += output.amount;
-        }
-
-        Ok((input, address.unwrap()))
-    }
-
-    fn get_output(&self) -> Result<u64, TransactionCheckFailure> {
-        let mut acc: u64 = 0;
-        for o in &self.outputs {
-            if o.amount == 0 {
-                return Err(TransactionCheckFailure::ZeroOutput);
-            }
-            acc += o.amount;
-        }
-
-        Ok(acc)
-    }
-
-    fn check_signature(&self, address: Address) -> bool {
         let hash = self.hash;
-        address.verify(&hash.0, &self.signature)
-    }
-
-    pub fn verify(&self, book: &UnspentOutputBook) -> Result<(), TransactionCheckFailure> {
-        if self.inputs.len() > MAX_TRANSACTION_INPUTS {
-            return Err(TransactionCheckFailure::TooManyInputs);
+        if address.verify(&hash.0, &self.signature) {
+            return Ok(());
         }
 
-        if self.outputs.len() > MAX_TRANSACTION_OUTPUTS {
-            return Err(TransactionCheckFailure::TooManyOutputs);
-        }
-
-        let (input, address) = self.get_input(book)?;
-        let output = self.get_output()?;
-
-        if output > input {
-            return Err(TransactionCheckFailure::OutputsExceedInputs);
-        }
-
-        if !self.check_signature(address) {
-            return Err(TransactionCheckFailure::BadSignature);
-        }
-
-        Ok(())
+        return Err(TransactionCheckFailure::BadSignature);
     }
 
     fn check_coinbase(&self, excedent: u64) -> Result<(), TransactionCheckFailure> {
@@ -304,7 +345,7 @@ impl Transaction {
             return Err(TransactionCheckFailure::TooManyOutputs);
         }
 
-        let output = self.get_output()?;
+        let output = self.outputs.iter().fold(0, |acc, o| acc + o.amount);
         if output > excedent + COINBASE_AMOUNT {
             return Err(TransactionCheckFailure::OutputsExceedInputs);
         }
@@ -382,9 +423,7 @@ impl Block {
 
         let coinbase = &transactions[0];
         if coinbase.inputs.len() == 0 {
-            let output = coinbase
-                .get_output()
-                .map_err(|e| BlockCheckFailure::TransactionCheckFailure(e))?;
+            let output = coinbase.excedent;
             if output > excedent + COINBASE_AMOUNT {
                 return Err(BlockCheckFailure::TransactionCheckFailure(
                     TransactionCheckFailure::OutputsExceedInputs,
@@ -465,7 +504,7 @@ impl Block {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, thread};
+    use std::{collections::HashMap, rc::Rc, thread};
 
     use super::*;
 
@@ -474,18 +513,17 @@ mod tests {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
 
-        let hash: TxHash = Default::default();
-        let mut book: UnspentOutputBook = HashMap::new();
-        book.insert(
-            (hash, 0),
-            Output {
-                recipient: address,
-                amount: 200,
-            },
-        );
+        let output = Output {
+            recipient: address,
+            amount: 200,
+        };
+        let previous = Rc::new(Transaction::coinbase(vec![output]));
+        let hash: TxHash = previous.hash;
+        let mut book: UnspentOutputSet = HashMap::new();
+        book.insert((hash, 0), address);
 
         let inputs = vec![Input {
-            transaction: hash,
+            transaction: previous,
             output_idx: 0,
         }];
         let outputs = vec![Output {
@@ -494,7 +532,7 @@ mod tests {
         }];
         let transaction = Transaction::signed(inputs, outputs, &key);
 
-        Transaction::verified(
+        Transaction::confirmed(
             transaction.inputs,
             transaction.outputs,
             transaction.signature,
@@ -504,92 +542,69 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "OutputsExceedInputs")]
     fn transaction_fails_with_invalid_amount() {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
 
-        let hash: TxHash = Default::default();
-        let mut book: UnspentOutputBook = HashMap::new();
-        book.insert(
-            (hash, 0),
-            Output {
-                recipient: address,
-                amount: 200,
-            },
-        );
+        let output = Output {
+            recipient: address,
+            amount: 200,
+        };
+        let previous = Rc::new(Transaction::coinbase(vec![output]));
+        let hash: TxHash = previous.hash;
+
+        let mut book: UnspentOutputSet = HashMap::new();
+        book.insert((hash, 0), address);
 
         let inputs = vec![Input {
-            transaction: hash,
+            transaction: previous,
             output_idx: 0,
         }];
         let outputs = vec![Output {
             recipient: Key::seed(&[1, 50, 12]).address(),
             amount: 400,
         }];
-        let transaction = Transaction::signed(inputs, outputs, &key);
 
-        let err = Transaction::verified(
-            transaction.inputs,
-            transaction.outputs,
-            transaction.signature,
-            &book,
-        );
-
-        assert!(matches!(
-            err,
-            Err(TransactionCheckFailure::OutputsExceedInputs)
-        ))
+        Transaction::signed(inputs, outputs, &key);
     }
 
     #[test]
+    #[should_panic(expected = "InputsDefineMultipleSenders")]
     fn transaction_fails_with_invalid_inputs() {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
 
-        let hash: TxHash = Default::default();
-        let mut book: UnspentOutputBook = HashMap::new();
-        book.insert(
-            (hash, 0),
-            Output {
-                recipient: address,
-                amount: 200,
-            },
-        );
-        book.insert(
-            (hash, 1),
-            Output {
-                recipient: Key::seed(&[1, 4, 29]).address(),
-                amount: 300,
-            },
-        );
+        let output1 = Output {
+            recipient: address,
+            amount: 100,
+        };
+        let output2 = Output {
+            recipient: Key::seed(&[1, 4, 29]).address(),
+            amount: 100,
+        };
+        let previous = Rc::new(Transaction::coinbase(vec![output1, output2]));
+        let hash: TxHash = previous.hash;
+
+        let mut book: UnspentOutputSet = HashMap::new();
+        book.insert((hash, 0), address);
+        book.insert((hash, 1), address);
 
         let inputs = vec![
             Input {
-                transaction: hash,
+                transaction: previous.clone(),
                 output_idx: 0,
             },
             Input {
-                transaction: hash,
+                transaction: previous,
                 output_idx: 1,
             },
         ];
         let outputs = vec![Output {
             recipient: Key::seed(&[1, 50, 12]).address(),
-            amount: 400,
+            amount: 100,
         }];
-        let transaction = Transaction::signed(inputs, outputs, &key);
-
-        let err = Transaction::verified(
-            transaction.inputs,
-            transaction.outputs,
-            transaction.signature,
-            &book,
-        );
-
-        assert!(matches!(
-            err,
-            Err(TransactionCheckFailure::InputsDefineMultipleSenders)
-        ))
+        Transaction::signed(inputs, outputs, &key);
     }
 
     #[test]
@@ -597,18 +612,18 @@ mod tests {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
 
-        let hash: TxHash = Default::default();
-        let mut book: UnspentOutputBook = HashMap::new();
-        book.insert(
-            (hash, 0),
-            Output {
-                recipient: address,
-                amount: 200,
-            },
-        );
+        let output = Output {
+            recipient: address,
+            amount: 200,
+        };
+        let previous = Rc::new(Transaction::coinbase(vec![output]));
+        let hash: TxHash = previous.hash;
+
+        let mut book: UnspentOutputSet = HashMap::new();
+        book.insert((hash, 0), address);
 
         let inputs = vec![Input {
-            transaction: hash,
+            transaction: previous,
             output_idx: 0,
         }];
         let outputs = vec![Output {
@@ -620,7 +635,7 @@ mod tests {
         let mut transaction = Transaction::signed(inputs, outputs, &key);
         transaction.signature = fake_signature;
 
-        let err = Transaction::verified(
+        let err = Transaction::confirmed(
             transaction.inputs,
             transaction.outputs,
             transaction.signature,
@@ -665,18 +680,18 @@ mod tests {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
 
-        let tx_hash: TxHash = Default::default();
-        let mut book: UnspentOutputBook = HashMap::new();
-        book.insert(
-            (tx_hash, 0),
-            Output {
-                recipient: address,
-                amount: 200,
-            },
-        );
+        let output = Output {
+            recipient: address,
+            amount: 200,
+        };
+        let previous = Rc::new(Transaction::coinbase(vec![output]));
+        let hash: TxHash = previous.hash;
+
+        let mut book: UnspentOutputSet = HashMap::new();
+        book.insert((hash, 0), address);
 
         let inputs = vec![Input {
-            transaction: tx_hash,
+            transaction: previous,
             output_idx: 0,
         }];
         let outputs = vec![Output {
@@ -705,18 +720,18 @@ mod tests {
         let key = Key::seed(&[5, 10, 25]);
         let address = key.address();
 
-        let tx_hash: TxHash = Default::default();
-        let mut book: UnspentOutputBook = HashMap::new();
-        book.insert(
-            (tx_hash, 0),
-            Output {
-                recipient: address,
-                amount: 200,
-            },
-        );
+        let output = Output {
+            recipient: address,
+            amount: 200,
+        };
+        let previous = Rc::new(Transaction::coinbase(vec![output]));
+        let hash: TxHash = previous.hash;
+
+        let mut book: UnspentOutputSet = HashMap::new();
+        book.insert((hash, 0), address);
 
         let inputs = vec![Input {
-            transaction: tx_hash,
+            transaction: previous,
             output_idx: 0,
         }];
         let outputs = vec![Output {

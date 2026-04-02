@@ -1,12 +1,10 @@
 use std::{collections::HashMap, rc::Rc};
 
-use crate::primitives::{
-    Address, Block, BlockCheckFailure, BlockHash, Output, Transaction, TxHash,
-};
+use crate::primitives::{Address, Block, BlockCheckFailure, BlockHash, Transaction, TxHash};
 
 const INVALIDATE_TIP_DIFFERENCE: u64 = 6;
 
-pub type UnspentOutputBook = HashMap<(TxHash, u64), Output>;
+pub type UnspentOutputSet = HashMap<(TxHash, u64), Address>;
 
 #[derive(Debug)]
 pub enum AddBlockFailure {
@@ -36,7 +34,7 @@ impl<'a> Iterator for BlockIterator<'a> {
 
 #[derive(Clone, Debug)]
 pub struct Tip {
-    unspent_outputs: UnspentOutputBook,
+    unspent_outputs: UnspentOutputSet,
     block: Rc<Block>,
 }
 
@@ -85,14 +83,14 @@ impl Tips {
     }
 }
 
-pub struct Node {
+pub struct Book {
     transaction_book: TransactionBook,
     blocks: BlockBook,
     tips: Tips,
     mempool: HashMap<TxHash, Rc<Transaction>>,
 }
 
-impl Node {
+impl Book {
     pub fn new() -> Self {
         Self {
             transaction_book: HashMap::new(),
@@ -108,7 +106,7 @@ impl Node {
     }
 
     fn build_tip(block: Rc<Block>) -> Tip {
-        let mut unspent_outputs: UnspentOutputBook = HashMap::new();
+        let mut unspent_outputs: UnspentOutputSet = HashMap::new();
         for b in block.iter() {
             Self::update_unspent_transactions(&mut unspent_outputs, b);
         }
@@ -119,18 +117,20 @@ impl Node {
         }
     }
 
-    fn update_unspent_transactions(unspent_outputs: &mut UnspentOutputBook, block: &Block) {
+    fn update_unspent_transactions(unspent_outputs: &mut UnspentOutputSet, block: &Block) {
         let inputs = block.transactions.iter().flat_map(|t| &t.inputs);
         inputs.for_each(|i| {
-            unspent_outputs.remove(&(i.transaction, i.output_idx));
+            unspent_outputs.remove(&(i.transaction.hash, i.output_idx));
         });
 
-        let outputs = block
-            .transactions
-            .iter()
-            .flat_map(|t| t.outputs.iter().enumerate().map(|(i, o)| (i, o, t.hash)));
-        outputs.for_each(|(i, o, t)| {
-            unspent_outputs.insert((t, i as u64), *o);
+        let outputs = block.transactions.iter().flat_map(|t| {
+            t.outputs
+                .iter()
+                .enumerate()
+                .map(|(i, o)| (o.recipient, i, t.hash))
+        });
+        outputs.for_each(|(r, i, t)| {
+            unspent_outputs.insert((t, i as u64), r);
         });
     }
 
@@ -165,9 +165,15 @@ impl Node {
             .longest_chain()?
             .unspent_outputs
             .iter()
-            .map(|(_, o)| o)
-            .filter(|o| o.recipient == address)
-            .fold(0, |acc, o| acc + o.amount)
+            .filter(|&(_, a)| a == &address)
+            .map(|((h, o), _)| (h, o))
+            .fold(0, |acc, (h, o)| {
+                acc + self
+                    .transaction_book
+                    .get(h)
+                    .and_then(|t| t.outputs.get(*o as usize).map(|o| o.amount))
+                    .unwrap_or(0)
+            })
             .into()
     }
 
@@ -182,10 +188,10 @@ impl Node {
             .filter(move |(_, t)| {
                 if t.inputs
                     .iter()
-                    .all(|i| unspent_outputs.contains_key(&(i.transaction, i.output_idx)))
+                    .all(|i| unspent_outputs.contains_key(&(i.transaction.hash, i.output_idx)))
                 {
                     t.inputs.iter().for_each(|i| {
-                        unspent_outputs.remove(&(i.transaction, i.output_idx));
+                        unspent_outputs.remove(&(i.transaction.hash, i.output_idx));
                     });
                     true
                 } else {
@@ -202,13 +208,13 @@ impl Node {
 mod tests {
     use std::rc::Rc;
 
-    use crate::primitives::{COINBASE_AMOUNT, Input, Key};
+    use crate::primitives::{COINBASE_AMOUNT, Input, Key, Output};
 
     use super::*;
 
     #[test]
     fn node_handles_fork_creates_two_tips() {
-        let mut node = Node::new();
+        let mut node = Book::new();
         let addr = Key::seed(&[1, 2, 3]).address();
         let addr2 = Key::seed(&[3, 5, 10]).address();
 
@@ -235,7 +241,7 @@ mod tests {
 
     #[test]
     fn node_selects_longest_chain_as_tip() {
-        let mut node = Node::new();
+        let mut node = Book::new();
         let key = Key::seed(&[9, 9, 9]);
         let addr = key.address();
 
@@ -261,17 +267,17 @@ mod tests {
 
     #[test]
     fn node_filters_double_spend_in_mempool() {
-        let mut node = Node::new();
+        let mut node = Book::new();
         let key = Key::seed(&[7, 7, 7]);
         let addr = key.address();
 
         let block = Rc::new(Block::mine(vec![], None, addr, 0));
-        let tx_hash = block.transactions[0].hash;
+        let tx = block.transactions[0].clone();
         node.add_block(block).unwrap();
 
         let tx1 = Transaction::signed(
             vec![Input {
-                transaction: tx_hash,
+                transaction: tx.clone(),
                 output_idx: 0,
             }],
             vec![Output {
@@ -283,7 +289,7 @@ mod tests {
 
         let tx2 = Transaction::signed(
             vec![Input {
-                transaction: tx_hash,
+                transaction: tx,
                 output_idx: 0,
             }],
             vec![Output {
@@ -303,7 +309,7 @@ mod tests {
 
     #[test]
     fn tips_get_filtered_by_chain_difference() {
-        let mut node = Node::new();
+        let mut node = Book::new();
         let key = Key::seed(&[8, 8, 8]);
         let addr = key.address();
 
@@ -330,7 +336,7 @@ mod tests {
 
     #[test]
     fn node_correct_balance() {
-        let mut node = Node::new();
+        let mut node = Book::new();
 
         let key = Key::seed(&[1, 15, 29]);
         let address = key.address();
@@ -339,12 +345,12 @@ mod tests {
 
         let block = Rc::new(Block::mine(vec![], None, address, 0));
 
-        let tx_hash = block.transactions[0].hash;
+        let tx = block.transactions[0].clone();
 
         node.add_block(block.clone()).unwrap();
 
         let inputs = vec![Input {
-            transaction: tx_hash,
+            transaction: tx,
             output_idx: 0,
         }];
 
@@ -374,7 +380,7 @@ mod tests {
 
     #[test]
     fn node_builds_tip_correctly() {
-        let mut node = Node::new();
+        let mut node = Book::new();
 
         let key = Key::seed(&[1, 54, 12]);
         let address = key.address();
@@ -402,13 +408,13 @@ mod tests {
 
     #[test]
     fn node_correct_transactions() {
-        let mut node = Node::new();
+        let mut node = Book::new();
 
         let key = Key::seed(&[1, 54, 12]);
         let address = key.address();
 
         let block = Rc::new(Block::mine(vec![], None, address, 0));
-        let mined_tx_hash = block.transactions[0].hash;
+        let mined_tx = block.transactions[0].clone();
 
         node.add_block(block.clone()).unwrap();
 
@@ -419,7 +425,7 @@ mod tests {
         let other_address = other_key.address();
 
         let block = Rc::new(Block::mine(vec![], Some(block), other_address, 0));
-        let other_mined_tx_hash = block.transactions[0].hash;
+        let other_mined_tx = block.transactions[0].clone();
 
         node.add_block(block.clone()).unwrap();
 
@@ -427,7 +433,7 @@ mod tests {
         println!("{:#?}", node.tips.longest_chain().unwrap().unspent_outputs);
 
         let inputs = vec![Input {
-            transaction: mined_tx_hash,
+            transaction: mined_tx,
             output_idx: 0,
         }];
 
@@ -447,7 +453,7 @@ mod tests {
         node.register_tx(tx);
 
         let inputs = vec![Input {
-            transaction: other_mined_tx_hash,
+            transaction: other_mined_tx,
             output_idx: 0,
         }];
 
